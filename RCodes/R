@@ -1,0 +1,246 @@
+#!/usr/bin/env Rscript
+# ==============================================================================
+# Title: Bayesian Structure Learning for Facial Geometric Features
+# Description:
+#   Performs Bayesian Network Structure Learning using three distinct algorithms:
+#   1. PC Algorithm (Constraint-based)
+#   2. GES (Greedy Equivalence Search) (Score-based)
+#   3. Hill-Climbing (Score-based with BIC)
+#
+#   The script handles data preprocessing (discretization), learns structures,
+#   visualizes the networks, and compares the resulting graphs.
+#
+# Author: [Your Name]
+# Affiliation: [Your Institution]
+# Date: 2023-10-27
+# ==============================================================================
+
+# Load required libraries
+suppressPackageStartupMessages({
+  library(bnlearn)
+  library(igraph)
+  library(ggraph)
+  library(ggplot2)
+  library(dplyr)
+  library(tidyr)
+})
+
+# ------------------------------------------------------------------------------
+# Configuration & Constants
+# ------------------------------------------------------------------------------
+CONFIG <- list(
+  input_file = "segment_features.csv",  # Input CSV from previous step
+  output_dir = "bn_results",            # Output directory
+  n_bins = 3,                           # Number of bins for discretization
+  alpha_pc = 0.01,                      # Significance level for PC algorithm
+  seed = 42                             # Random seed for reproducibility
+)
+
+# Create output directory if it doesn't exist
+if (!dir.exists(CONFIG$output_dir)) {
+  dir.create(CONFIG$output_dir, recursive = TRUE)
+}
+
+# ------------------------------------------------------------------------------
+# 1. Data Preprocessing
+# ------------------------------------------------------------------------------
+
+load_and_preprocess_data <- function(file_path, n_bins) {
+  cat("📥 Loading data from:", file_path, "\n")
+
+  if (!file.exists(file_path)) {
+    stop(paste("Error: File not found:", file_path))
+  }
+
+  df <- read.csv(file_path, stringsAsFactors = FALSE)
+
+  # Remove non-feature columns (labels, image names) if present
+  cols_to_remove <- c("label", "image", "image_name", "filename")
+  df <- df[, !names(df) %in% cols_to_remove, drop = FALSE]
+
+  # Remove columns with zero variance or too many NAs
+  df <- df[, sapply(df, function(x) var(x, na.rm = TRUE) > 0 & sum(is.na(x))/length(x) < 0.5)]
+
+  # Impute remaining NAs with median
+  for (col in names(df)) {
+    if (any(is.na(df[[col]]))) {
+      median_val <- median(df[[col]], na.rm = TRUE)
+      df[[col]][is.na(df[[col]])] <- median_val
+    }
+  }
+
+  cat("🔄 Discretizing data into", n_bins, "bins using Hartemink's method...\n")
+  # bnlearn requires discrete data for most standard algorithms
+  df_disc <- discretize(df, method = "interval", breaks = n_bins)
+
+  # Convert to factors (required by bnlearn)
+  df_disc <- as.data.frame(lapply(df_disc, as.factor))
+
+  cat("✅ Data ready:", nrow(df_disc), "samples,", ncol(df_disc), "features.\n")
+  return(df_disc)
+}
+
+# ------------------------------------------------------------------------------
+# 2. Structure Learning Algorithms
+# ------------------------------------------------------------------------------
+
+run_pc_algorithm <- function(data, alpha) {
+  cat("\n🧠 Running PC Algorithm (Constraint-based)...\n")
+  start_time <- Sys.time()
+
+  # PC algorithm uses conditional independence tests
+  bn_pc <- pc.stable(data, alpha = alpha, test = "chisq")
+
+  end_time <- Sys.time()
+  cat("⏱️  Time taken:", round(difftime(end_time, start_time, units = "secs"), 2), "seconds\n")
+  cat("🔗 Edges found:", length(arcs(bn_pc)), "\n")
+
+  return(list(model = bn_pc, time = difftime(end_time, start_time, units = "secs")))
+}
+
+run_ges_algorithm <- function(data) {
+  cat("\n🧠 Running GES Algorithm (Score-based)...\n")
+  start_time <- Sys.time()
+
+  # GES searches through equivalence classes
+  bn_ges <- ges(data, score = "bde", iss = 10) # bde is common for discrete
+
+  end_time <- Sys.time()
+  cat("⏱️  Time taken:", round(difftime(end_time, start_time, units = "secs"), 2), "seconds\n")
+  cat("🔗 Edges found:", length(arcs(bn_ges)), "\n")
+
+  return(list(model = bn_ges, time = difftime(end_time, start_time, units = "secs")))
+}
+
+run_hillclimbing_algorithm <- function(data) {
+  cat("\n🧠 Running Hill-Climbing Algorithm (Score-based + BIC)...\n")
+  start_time <- Sys.time()
+
+  # Hill-climbing with random restarts to avoid local optima
+  bn_hc <- hc(data, score = "bic", restart = 10, perturb = 10)
+
+  end_time <- Sys.time()
+  cat("⏱️  Time taken:", round(difftime(end_time, start_time, units = "secs"), 2), "seconds\n")
+  cat("🔗 Edges found:", length(arcs(bn_hc)), "\n")
+
+  return(list(model = bn_hc, time = difftime(end_time, start_time, units = "secs")))
+}
+
+# ------------------------------------------------------------------------------
+# 3. Visualization
+# ------------------------------------------------------------------------------
+
+plot_network <- function(bn_model, title, output_file) {
+  cat("🎨 Plotting network:", title, "\n")
+
+  # Convert bnlearn object to igraph
+  ig <- as.igraph(bn_model)
+
+  # Create a tidy graph for ggraph
+  tg <- tidygraph::as_tidy_graph(ig)
+
+  p <- ggraph(tg, layout = "fr") + # Fruchterman-Reingold layout
+    geom_edge_link(aes(color = direction), arrow = arrow(length = unit(2, 'mm')), end_cap = circle(3, 'mm')) +
+    geom_node_point(color = "steelblue", size = 5) +
+    geom_node_text(aes(label = name), repel = TRUE, point.padding = unit(0.2, "lines"), size = 3) +
+    theme_void() +
+    labs(title = title, subtitle = paste("Edges:", length(E(ig)))) +
+    theme(plot.title = element_text(hjust = 0.5, face = "bold"),
+          plot.subtitle = element_text(hjust = 0.5))
+
+  ggsave(output_file, plot = p, width = 10, height = 8, dpi = 150)
+  cat("💾 Saved plot to:", output_file, "\n")
+}
+
+# ------------------------------------------------------------------------------
+# 4. Comparison & Analysis
+# ------------------------------------------------------------------------------
+
+compare_models <- function(results_list) {
+  cat("\n📊 Comparing Models...\n")
+
+  comparison_df <- data.frame(
+    Algorithm = character(),
+    Edges = integer(),
+    Nodes = integer(),
+    Time_Sec = numeric(),
+    Density = numeric(),
+    stringsAsFactors = FALSE
+  )
+
+  for (name in names(results_list)) {
+    res <- results_list[[name]]
+    bn <- res$model
+    arcs_mat <- arcs(bn)
+    n_edges <- nrow(arcs_mat)
+    n_nodes <- length(unique(c(arcs_mat$from, arcs_mat$to)))
+    density <- n_edges / (n_nodes * (n_nodes - 1)) # Directed density
+
+    comparison_df <- rbind(comparison_df, data.frame(
+      Algorithm = name,
+      Edges = n_edges,
+      Nodes = n_nodes,
+      Time_Sec = as.numeric(res$time),
+      Density = round(density, 4)
+    ))
+  }
+
+  print(comparison_df)
+
+  # Save comparison table
+  write.csv(comparison_df, file.path(CONFIG$output_dir, "model_comparison.csv"), row.names = FALSE)
+  cat("💾 Saved comparison table to: model_comparison.csv\n")
+
+  return(comparison_df)
+}
+
+# ------------------------------------------------------------------------------
+# Main Execution
+# ------------------------------------------------------------------------------
+
+main <- function() {
+  set.seed(CONFIG$seed)
+
+  cat("=================================================================\n")
+  cat("   Bayesian Structure Learning for Facial Features (R Version)\n")
+  cat("=================================================================\n")
+
+  # 1. Load Data
+  data_disc <- load_and_preprocess_data(CONFIG$input_file, CONFIG$n_bins)
+
+  # 2. Run Algorithms
+  results <- list()
+
+  # PC Algorithm
+  results[["PC"]] <- run_pc_algorithm(data_disc, CONFIG$alpha_pc)
+
+  # GES Algorithm
+  results[["GES"]] <- run_ges_algorithm(data_disc)
+
+  # Hill-Climbing Algorithm
+  results[["HillClimbing"]] <- run_hillclimbing_algorithm(data_disc)
+
+  # 3. Visualize
+  plot_network(results[["PC"]]$model, "PC Algorithm Structure",
+               file.path(CONFIG$output_dir, "network_pc.png"))
+  plot_network(results[["GES"]]$model, "GES Algorithm Structure",
+               file.path(CONFIG$output_dir, "network_ges.png"))
+  plot_network(results[["HillClimbing"]]$model, "Hill-Climbing (BIC) Structure",
+               file.path(CONFIG$output_dir, "network_hc.png"))
+
+  # 4. Compare
+  compare_models(results)
+
+  # 5. Save Models (optional, as RDS)
+  saveRDS(results, file.path(CONFIG$output_dir, "all_models.rds"))
+  cat("\n✅ All processes completed successfully!\n")
+}
+
+# Run main function
+if (!interactive()) {
+  main()
+} else {
+  # If running interactively in RStudio, allow user to change config first
+  cat("Running in interactive mode. Ensure 'segment_features.csv' is in the working directory.\n")
+  # main() # Uncomment to run immediately
+}
