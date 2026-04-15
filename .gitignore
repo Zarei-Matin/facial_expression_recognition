@@ -1,0 +1,13 @@
+# Virtual environment
+.venv/
+
+# PyCharm
+.idea/
+*.iml
+
+# Python
+__pycache__/
+*.pyc
+
+# Dataset
+Train/
